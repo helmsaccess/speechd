@@ -42,6 +42,10 @@
 // for the buffer size which will be allocated on the heap, to store the samples produced by speech dispatcher and read by pipewire
 //  this buffer will be used as backing storage by a ring buffer, which will also insure that the threads are syncronised when reading from and writing to the storage area
 #define SAMPLE_BUFFER_SIZE (16 * 1024) // taken from the pipewire ringbuffer example
+// latency to request from the graph when AudioPulseMinLength is not set, the same default as the pulse backend
+#define DEFAULT_LATENCY_MS 10
+// smallest latency to request, in frames at 48 kHz: pipewire-pulse grants speech-dispatcher's pulse streams no less (pulse.min.quantum 512/48000), as shorter periods risk underruns
+#define MIN_LATENCY_FRAMES 512
 
 // speech dispatcher backend entry point, defined in multiple configurations
 #ifdef USE_DLOPEN
@@ -260,9 +264,12 @@ static const struct pw_stream_events stream_events = {
 
 // open a pipewire connection and initialize a non-blocking main loop
 // pars[1] contains the name of the sink
+// pars[4] contains the latency to request, in milliseconds (AudioPulseMinLength)
 static AudioID *pipewire_open(void **pars)
 {
     module_state *state = (module_state *)malloc(sizeof(module_state));
+    struct pw_properties *props;
+    int latency_ms = DEFAULT_LATENCY_MS;
     // forward all pipewire messages to log
     pw_log_set(&forward_log_interface);
     pipewire_set_log_level(3);
@@ -276,7 +283,21 @@ static AudioID *pipewire_open(void **pars)
     state->rb = SPA_RINGBUFFER_INIT();
     state->sample_buffer = malloc(SAMPLE_BUFFER_SIZE);
     // initialise the event file descriptor and the stream
-    state->stream = pw_stream_new_simple(state->inner_loop, pars[1], pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Playback", PW_KEY_MEDIA_ROLE, "Accessibility", NULL), &stream_events, state);
+    props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Playback", PW_KEY_MEDIA_ROLE, "Accessibility", NULL);
+    // without a latency request the graph runs at its default quantum, typically 1024 frames (21 ms at 48 kHz), and every utterance waits for up to two such periods before it can be heard
+    if (pars[4] != NULL && atoi(pars[4]) > 0)
+        latency_ms = atoi(pars[4]);
+    if (latency_ms <= MIN_LATENCY_FRAMES / 48)
+    {
+        pw_properties_setf(props, PW_KEY_NODE_LATENCY, "%d/48000", MIN_LATENCY_FRAMES);
+        message(4, "requesting a latency of %d/48000", MIN_LATENCY_FRAMES);
+    }
+    else
+    {
+        pw_properties_setf(props, PW_KEY_NODE_LATENCY, "%d/1000", latency_ms);
+        message(4, "requesting a latency of %d ms", latency_ms);
+    }
+    state->stream = pw_stream_new_simple(state->inner_loop, pars[1], props, &stream_events, state);
     if (!state->stream)
 	return NULL;
     if ((state->eventfd_number = spa_system_eventfd_create(state->inner_loop->system, SPA_FD_CLOEXEC)) < 0)
